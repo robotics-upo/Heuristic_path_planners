@@ -1,0 +1,43 @@
+# Heuristic_path_planners (IROS 2022, Fast Cost-aware Lazy-Theta*): build and headless check.
+#   docker build -f docker/Dockerfile.demo -t heuristic-planners:demo .
+#   docker run --init --rm --cpus=2 --memory=6g heuristic-planners:demo
+# All tables (<out> must be writable for the container user):
+#   docker run --init --rm --cpus=2 --memory=6g -v <out>:/out \
+#     heuristic-planners:demo python3 /ws/demo/run_demo.py --full --out /out
+FROM ros:noetic-ros-base-focal
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git python3-numpy python3-scipy libssl-dev libeigen3-dev \
+      ros-noetic-pcl-ros ros-noetic-pcl-conversions ros-noetic-octomap-ros \
+      ros-noetic-costmap-2d ros-noetic-map-server \
+    && rm -rf /var/lib/apt/lists/*
+
+# The authors' package, unchanged, built with catkin as in the README. Debug features are OFF by default.
+COPY . /ws/src/heuristic_planners
+RUN rm -rf /ws/src/heuristic_planners/.git \
+    && . /opt/ros/noetic/setup.sh && cd /ws \
+    && catkin_make -j2
+
+# The same sources as plain C++ libraries (the authors' own option, no ROS), for the driver.
+RUN cmake -S /ws/src/heuristic_planners -B /ws/plain -DBUILD_ROS_SUPPORT=OFF -DBUILD_DOC=OFF \
+    && cmake --build /ws/plain -j2
+
+# The authors' branch edf_properties: its launch file has cost weight 500 and line of sight 1 m, the settings of
+# Table 1 of their later preprint (arXiv 2505.24024).
+RUN git clone --single-branch -b edf_properties \
+      https://github.com/robotics-upo/Heuristic_path_planners.git /ws/edf \
+    && git -C /ws/edf checkout 8356d4a && rm -rf /ws/edf/.git \
+    && cmake -S /ws/edf -B /ws/edf_plain -DBUILD_ROS_SUPPORT=OFF -DBUILD_DOC=OFF \
+    && cmake --build /ws/edf_plain -j2 --target AlgorithmBase AStar AStarM1 ThetaStar LazyThetaStar LazyThetaStarM1
+
+COPY docker/demo /ws/demo
+RUN bash /ws/demo/build_driver.sh
+
+# The authors' node computes the distance grid of a map once and saves it beside the map (1 to 2 min here).
+ENV ROS_HOSTNAME=localhost ROS_MASTER_URI=http://localhost:11311
+RUN bash -c "source /ws/devel/setup.bash && mkdir /ws/grids && python3 /ws/demo/node_run.py --map maze --out /ws/grids \
+      && python3 /ws/demo/node_run.py --map mbzirc_challenge3 --out /ws/grids"
+
+RUN useradd -m -u 1000 demo && chmod -R a+rwX /ws/src/heuristic_planners/resources/3dmaps
+USER demo
+CMD ["python3", "/ws/demo/run_demo.py"]
